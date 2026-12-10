@@ -60,6 +60,7 @@ def normalise_event(event: dict) -> dict:
     return result
 
 
+# Read the test events from a JSON or JSON Lines file (one event per line).
 def load_events(path: Path) -> list[dict]:
     content = path.read_text(encoding="utf-8")
     if path.suffix.lower() == ".json":
@@ -108,6 +109,7 @@ def apply_id_suffix(events: list[dict], suffix: str) -> None:
             event["professor_id"] = f"{event['professor_id']}-{suffix}"
 
 
+# POST one event to Siddhi's /customer source and return the status code and response body.
 def send_event(url: str, event: dict, timeout: float) -> tuple[int, str]:
     body = json.dumps(event).encode("utf-8")
     request = Request(
@@ -120,6 +122,7 @@ def send_event(url: str, event: dict, timeout: float) -> tuple[int, str]:
         return response.status, response.read().decode("utf-8")
 
 
+# Command line options: event file, Siddhi URL, delay between events, timeout and ID suffix.
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Send JSON or JSONL professor-transfer events to Siddhi."
@@ -141,6 +144,7 @@ def parse_args():
     return parser.parse_args()
 
 
+# Event source for P5: send every transfer request in the file to Siddhi, one after another.
 def main() -> int:
     args = parse_args()
     if args.delay < 0 or args.timeout <= 0:

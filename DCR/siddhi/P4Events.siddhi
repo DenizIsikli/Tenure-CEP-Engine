@@ -23,28 +23,32 @@ define stream Alerts (caseId string, authorId string, publications long);
       @map(type='text', @payload("{{time}} [SIDDHI] {{label}} | case={{caseId}} author={{author}} work={{work}} info={{detail}}")))
 define stream LogStream (time string, label string, caseId string, author string, work string, detail string);
 
+-- State: number of publications received per researcher (filled by Q2, read by Q3)
 @primaryKey('authorId')
 define table PublicationCount (authorId string, publications long);
 
--- Rule 1 (CEP -> PAIS): forward each new publication to the PAIS and count it
+-- Q1 (CEP -> PAIS): forward each new publication to the PAIS, which executes "Update research output"
 from PublicationStream
 select authorId, workId
 insert into ResearchOutputUpdated;
 
+-- Q2: count the publications per researcher and store the count in PublicationCount
 from PublicationStream
 select authorId, count() as publications
 group by authorId
 update or insert into PublicationCount
   on PublicationCount.authorId == authorId;
 
--- Rule 2 (PAIS -> CEP): assessment requested with fewer than 3 publications
+-- Q3 (PAIS -> CEP): when the PAIS reports a (early) request for assessment, join it with the
+-- publication count and raise an alert to HR if fewer than 3 publications are registered
+-- (a researcher without any publication has no row yet, hence the left outer join and 0L)
 from ProcessEventStream[activity == 'req' or activity == 'early'] as r
   left outer join PublicationCount as p on r.authorId == p.authorId
 select r.caseId, r.authorId, ifThenElse(p.publications is null, 0L, p.publications) as publications
 having publications < 3
 insert into Alerts;
 
--- Logging: every step Siddhi takes is written to the central log
+-- Logging: every step Siddhi takes is written to the central proof log, one query per input/output
 from PublicationStream
 select time:currentTimestamp() as time, 'received paper from poller' as label, '-' as caseId, authorId as author, workId as work, publicationDate as detail
 insert into LogStream;

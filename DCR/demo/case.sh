@@ -1,6 +1,10 @@
 #!/bin/sh
 # Plays the users of the PAIS for one tenure-track case.
 # Usage: case.sh setup | finish
+#   setup:  creates the case, runs the first years, advances the clock to the final year,
+#           requests the assessment and shows that it is refused before research output exists
+#   finish: waits until Siddhi's research output has unblocked the assessment, completes the
+#           case (qualified, transfer) and exports the XES event log
 P=${PAIS:-http://pais:8090}
 S=${SIDDHI:-http://siddhi:8006}
 LOG=${LOG_FILE:-/logs/p4_proof_log.txt}
@@ -14,6 +18,7 @@ wait_for() {  # wait until a URL answers at all (POST, since Siddhi's HTTP sourc
   until [ "$(curl -s -o /dev/null -w '%{http_code}' -XPOST "$1")" != "000" ]; do sleep 2; done
 }
 
+# setup: run by the case-setup container before the poller starts
 if [ "$1" = "setup" ]; then
   echo "=== P4 tenure-track demo, run started $(date -u '+%Y-%m-%d %H:%M:%S') (UTC) ===" > "$LOG"
   echo "Waiting for PAIS and Siddhi..."
@@ -30,6 +35,7 @@ if [ "$1" = "setup" ]; then
   echo "Assessment before research output:"; curl -s -XPOST "$P/cases/$C/events/a1"
 fi
 
+# finish: run by the case-finish container, polls the PAIS until the assessment is allowed
 if [ "$1" = "finish" ]; then
   echo "Waiting for research output to unblock the assessment..."
   until [ "$(curl -s -o /dev/null -w '%{http_code}' -XPOST "$P/cases/$C/events/a1")" = "200" ]; do sleep 2; done

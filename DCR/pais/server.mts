@@ -8,7 +8,8 @@ import { executeS, isEnabledS } from "./vendor/dcr-js/dcr-engine/src/executionEn
 const SIDDHI = process.env.SIDDHI_URL ?? "http://localhost:8006/dcr-events";
 const LOG_FILE = process.env.LOG_FILE; // optional, e.g. ~/Desktop/p4_proof_log.txt
 
-// Append one line to the shared proof log, if LOG_FILE is set
+// Append one line to the shared proof log (only if LOG_FILE is set), e.g.
+// "2026-11-24 20:43:31 [PAIS] executed event | case=case1 event=..."
 function log(label: string, fields: Record<string, unknown> = {}) {
     if (!LOG_FILE) return;
     const details = Object.entries(fields)
@@ -19,7 +20,7 @@ function log(label: string, fields: Record<string, unknown> = {}) {
 }
 const DAY = 86_400_000;
 
-// Load the model
+// Load the DCR moddle packages (the XML schema of processdoctor) and parse the TO-BE model
 const res = "./vendor/dcr-js/modeler/lib/moddle/resources/";
 const pkgs: any = {};
 for (const f of fs.readdirSync(res)) {
@@ -29,6 +30,8 @@ for (const f of fs.readdirSync(res)) {
 const xml = fs.readFileSync("p4_career_advancement_tobe.xml", "utf8");
 const model: any = await new Reader(new Moddle(pkgs)).fromXML(xml, "dcr:Definitions");
 const els: any[] = [];
+// Turn the parsed model into the element registry that dcr-js' moddleToDCR expects:
+// every event/nesting becomes an element with children, every relation a separate element
 const wrap = (bo: any): any => {
     const kids = bo.boardElements || [];
     const el = {
@@ -44,7 +47,9 @@ const wrap = (bo: any): any => {
     return el;
 };
 wrap(model.rootElement.rootElements[0]);
+// Minimal stand-in for the modeler's element registry, used by moddleToDCR
 const registry = { filter: (f: any) => els.filter(f), get: (id: string) => els.find((e) => e.id === id) };
+// Role of every event (e.g. "Case system", "Employee"), used for automation and the XES log
 const role: Record<string, string> = Object.fromEntries(
     els.filter((e) => e.type === "dcr:Event").map((e) => [e.id, e.businessObject.role]),
 );
@@ -54,6 +59,10 @@ const cases: Record<string, { authorId: string; g: any; now: Date; log: any[] }>
 
 const lastBlocked: Record<string, string> = {}; // avoid logging the same refusal repeatedly
 
+// Try to execute event `ev` in case `id`.
+// If the DCR rules do not allow it, the refusal (with the violated rule) is logged and returned.
+// Otherwise the event is executed, stored for the XES log, reported to Siddhi (PAIS -> CEP),
+// and any Case system events that became due are executed afterwards.
 async function execute(id: string, ev: string) {
     const c = cases[id];
     const st = isEnabledS(ev, c.g, c.g.subProcessMap[ev] ?? c.g, {}, c.now);
@@ -81,7 +90,9 @@ async function execute(id: string, ev: string) {
     return st;
 }
 
-// The case system executes its own timer and check events when they are due
+// The case system executes its own timer and check events when they are due:
+// it runs the first Case system event that is included, pending and enabled
+// ("update" is excluded, as it is only triggered by Siddhi)
 async function autoRun(id: string) {
     const c = cases[id];
     for (const e of c.g.events)
@@ -95,7 +106,10 @@ async function autoRun(id: string) {
             return execute(id, e);
 }
 
+// Build an XES event log with one trace per case and one event per executed activity
+// (activity, role and simulated timestamp), used for conformance checking in processdoctor
 function xes() {
+    // Format one stored log entry as an XES <event>
     const ev = (l: any) =>
         `<event><string key="concept:name" value="${l.label}"/><string key="org:resource" value="${l.role}"/><string key="role" value="${l.role}"/>` +
         `<date key="time:timestamp" value="${l.time}"/></event>`;
@@ -110,12 +124,19 @@ function xes() {
     );
 }
 
-// REST API
+// REST API: one handler that routes on the URL
+//   POST /cases                      create a case (one tenure-track employee)
+//   POST /cases/{id}/events/{event}  execute an event (200) or refuse it (409)
+//   POST /cases/{id}/advance         advance the simulated clock by {days}
+//   POST /research-output            called by Siddhi when a new publication arrives (CEP -> PAIS)
+//   GET  /log.xes                    export the event log
+//   GET  /health                     used by Docker Compose to know the PAIS is up
 http.createServer(async (req, res) => {
     let body = "";
     for await (const d of req) body += d;
     const b = body ? (JSON.parse(body).event ?? JSON.parse(body)) : {};
     const [a, id, kind, ev] = (req.url ?? "").split("/").filter(Boolean);
+    // Send a JSON (or plain text) response with the given status code
     const reply = (code: number, data: any) => {
         res.writeHead(code);
         res.end(typeof data === "string" ? data : JSON.stringify(data) + "\n");

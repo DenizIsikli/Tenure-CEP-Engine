@@ -19,10 +19,13 @@ EVENT_STORE = LOG_DIR / f"{RUN_ID}_events.json"
 XES_FILE = XES_DIR / f"{RUN_ID}_process_log.xes"
 
 
+# Current time in UTC as an ISO 8601 string (fallback timestamp).
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Turn an event forwarded by Siddhi into one log entry with case ID, activity, timestamp,
+# role, error and payload (the payload arrives as a JSON string and is parsed).
 def normalize_event_payload(data):
     payload = data.get("event") if isinstance(data, dict) and "event" in data and isinstance(data["event"], dict) else data
 
@@ -63,11 +66,14 @@ def normalize_event_payload(data):
     }
 
 
+# Save all logged events of this run to the JSON event store.
 def write_json_store(events):
     with open(EVENT_STORE, "w", encoding="utf-8") as f:
         json.dump(events, f, indent=2)
 
 
+# Write the XES event log: one trace per transfer ID, events sorted by timestamp, with the
+# activity, timestamp, role (org:resource and role, as processdoctor expects) and the payload.
 def build_xes(events):
     root = ET.Element(
         "log",
@@ -159,6 +165,8 @@ def build_xes(events):
     tree.write(XES_FILE, encoding="utf-8", xml_declaration=True)
 
 
+# Endpoint called by Siddhi's Logging sink for every executed activity (PAIS -> CEP -> log).
+# The lock makes read, append, write and XES build one step, so simultaneous events are not lost.
 @app.route("/log", methods=["POST"])
 def log_event():
     data = request.get_json(silent=True) or {}

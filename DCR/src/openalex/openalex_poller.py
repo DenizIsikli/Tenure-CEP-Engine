@@ -1,3 +1,8 @@
+"""Event source for P4: polls OpenAlex for new works of one researcher and sends each new
+work once to Siddhi as a JSON event over HTTP.
+
+Usage: python openalex_poller.py <OpenAlex author ID> [from publication date]
+"""
 import json, os, sys, time, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -7,6 +12,7 @@ SIDDHI    = os.environ.get("SIDDHI_URL", "http://localhost:8006/publications")
 INTERVAL  = int(os.environ.get("POLL_INTERVAL", "60"))
 API_KEY   = os.environ.get("OPENALEX_API_KEY")
 LOG_FILE  = os.environ.get("LOG_FILE")            # optional, e.g. ~/Desktop/p4_proof_log.txt
+# IDs of works already sent, so that every publication is emitted only once
 STATE     = Path(__file__).parent / "state" / f"seen_{AUTHOR_ID}.json"
 
 
@@ -21,6 +27,7 @@ def log(label, **fields):
 
 
 def fetch_works():
+    """Ask the OpenAlex works API for the author's works published since SINCE, newest first."""
     params = {"filter": f"author.id:{AUTHOR_ID},from_publication_date:{SINCE}",
               "sort": "publication_date:desc", "per_page": "50"}
     if API_KEY:
@@ -31,6 +38,7 @@ def fetch_works():
 
 
 def send(work):
+    """Send one work to Siddhi's /publications source as {"event": {authorId, workId, publicationDate}}."""
     body = {"event": {"authorId": AUTHOR_ID,
                       "workId": work["id"].rsplit("/", 1)[-1],
                       "publicationDate": work.get("publication_date") or ""}}
@@ -40,6 +48,8 @@ def send(work):
 
 
 def main():
+    """Poll every INTERVAL seconds, send works not seen before and remember them in STATE.
+    Errors (e.g. network) are printed and the loop simply tries again at the next poll."""
     STATE.parent.mkdir(exist_ok=True)
     seen = set(json.loads(STATE.read_text())) if STATE.exists() else set()
     print(f"Polling OpenAlex for {AUTHOR_ID} every {INTERVAL}s, sending to {SIDDHI}")

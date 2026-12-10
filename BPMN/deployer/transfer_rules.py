@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 
+# Read a required amount as a non-negative number, with a clear error message.
 def _amount(value: Any, field_name: str) -> float:
     if value is None or value == "":
         raise ValueError(f"{field_name} is required")

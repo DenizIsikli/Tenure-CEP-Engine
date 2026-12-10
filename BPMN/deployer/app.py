@@ -81,10 +81,12 @@ NUMERIC_FIELDS = {
 BOOLEAN_FIELDS = {"deanAcademicFit", "deanFundingApproved"}
 
 
+# Current time in UTC as an ISO 8601 string (used for timestamps in the database and the event log).
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Open the SQLite database of the communication service (creates the folder if needed).
 def db_connect() -> sqlite3.Connection:
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH, timeout=30)
@@ -92,6 +94,8 @@ def db_connect() -> sqlite3.Connection:
     return connection
 
 
+# Create the professors and transfers tables if they do not exist, and migrate older databases
+# that lack the domain column.
 def init_database() -> None:
     with db_connect() as connection:
         connection.execute(
@@ -132,6 +136,7 @@ def init_database() -> None:
         )
 
 
+# Insert or update a transfer with its status and all process variables (stored as JSON).
 def save_transfer(transfer_id: str, variables: dict[str, Any], status: str = "STARTED") -> None:
     with db_connect() as connection:
         connection.execute(
@@ -144,6 +149,7 @@ def save_transfer(transfer_id: str, variables: dict[str, Any], status: str = "ST
         )
 
 
+# Merge new values into the stored process variables of a transfer.
 def merge_transfer_variables(transfer_id: str, updates: dict[str, Any]) -> None:
     with db_connect() as connection:
         row = connection.execute(
@@ -158,6 +164,7 @@ def merge_transfer_variables(transfer_id: str, updates: dict[str, Any]) -> None:
             )
 
 
+# Store the Current Department's assessment (research and funding) for a transfer.
 def save_current_department_result(transfer_id: str, result: dict[str, Any]) -> None:
     with db_connect() as connection:
         row = connection.execute(
@@ -173,6 +180,7 @@ def save_current_department_result(transfer_id: str, result: dict[str, Any]) -> 
             )
 
 
+# Store the Dean's review result for a transfer.
 def save_dean_decision(transfer_id: str, result: dict[str, Any]) -> None:
     merge_transfer_variables(transfer_id, result)
     with db_connect() as connection:
@@ -182,6 +190,7 @@ def save_dean_decision(transfer_id: str, result: dict[str, Any]) -> None:
         )
 
 
+# Store the final transfer decision and set the status to APPROVED or REJECTED.
 def save_final_decision(transfer_id: str, result: dict[str, Any]) -> None:
     status = "APPROVED" if result.get("approved") is True else "REJECTED"
     merge_transfer_variables(transfer_id, result)
@@ -192,6 +201,7 @@ def save_final_decision(transfer_id: str, result: dict[str, Any]) -> None:
         )
 
 
+# Insert a professor or update the known fields (missing values keep the old value).
 def upsert_professor(variables: dict[str, Any]) -> None:
     professor_id = variables.get("professorId")
     if not professor_id:
@@ -220,6 +230,7 @@ def upsert_professor(variables: dict[str, Any]) -> None:
         )
 
 
+# Move a professor to the target department (end of an approved department transfer).
 def update_professor_department(variables: dict[str, Any]) -> None:
     professor_id = variables.get("professorId")
     target_department = variables.get("targetDepartment")
@@ -233,6 +244,7 @@ def update_professor_department(variables: dict[str, Any]) -> None:
         )
 
 
+# Move a professor to the target section (end of an internal section transfer).
 def update_professor_section(variables: dict[str, Any]) -> None:
     professor_id = variables.get("professorId")
     target_section = variables.get("targetSection")
@@ -246,6 +258,8 @@ def update_professor_section(variables: dict[str, Any]) -> None:
         )
 
 
+# Map the incoming request fields (snake_case from Siddhi or camelCase) to the process variable
+# names, keep only known fields and convert numbers and booleans.
 def normalise_variables(data: dict[str, Any]) -> dict[str, Any]:
     raw = data.get("variables", {})
     if isinstance(raw, str):
@@ -278,6 +292,8 @@ def normalise_variables(data: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+# Check that a start request has a transfer ID, a transfer type and a professor, plus the fields
+# needed for a department transfer. Returns (transfer ID, within department, process variables).
 def validate_start_request(data: dict[str, Any]) -> tuple[str, bool, dict[str, Any]]:
     transfer_id = data.get("transferId") or data.get("transfer_id")
     if not isinstance(transfer_id, str) or not transfer_id.strip():
@@ -310,6 +326,8 @@ def validate_start_request(data: dict[str, Any]) -> tuple[str, bool, dict[str, A
     return transfer_id.strip(), within_department, variables
 
 
+# PAIS -> CEP: report one executed activity to Siddhi (/middleman), which forwards it to the
+# logging service that builds the XES event log. A failed call is logged as a warning.
 def log_event(event_name: str, transfer_id: str, role: str, payload: dict[str, Any]) -> None:
     body = {
         "transfer_id": str(transfer_id), "event": event_name,
@@ -323,12 +341,14 @@ def log_event(event_name: str, transfer_id: str, role: str, payload: dict[str, A
         logger.warning("Siddhi logging callback failed for %s: %s", event_name, exc)
 
 
+# Run a coroutine on the Zeebe event loop from a Flask thread and wait for its result.
 def run_async(coroutine):
     if event_loop is None:
         raise RuntimeError("Zeebe event loop is not ready")
     return asyncio.run_coroutine_threadsafe(coroutine, event_loop).result(timeout=60)
 
 
+# Publish a BPMN message to Zeebe, correlated by the given key (the transfer ID).
 async def publish_message(name: str, correlation_key: str, variables: dict[str, Any], message_id: str | None = None) -> None:
     if client is None:
         raise RuntimeError("Zeebe client is not ready")
@@ -349,6 +369,7 @@ async def publish_final_decision_to_processes(transfer_id: str, variables: dict[
     )
 
 
+# Send a request to the simulated Future Department service and return its JSON answer.
 def call_future_department(path: str, payload: dict[str, Any]) -> dict[str, Any]:
     response = requests.post(FUTURE_DEPARTMENT_URL + path, json=payload, timeout=20)
     response.raise_for_status()
@@ -362,11 +383,15 @@ def call_future_department(path: str, payload: dict[str, Any]) -> dict[str, Any]
 # Flask API
 # ---------------------------------------------------------------------------
 
+# Health check used by Docker Compose and the event stream (also says whether Zeebe is ready).
 @app.get("/health")
 def health():
     return jsonify({"status": "ok", "zeebe_ready": client is not None})
 
 
+# CEP -> PAIS: called by Siddhi (Q1) for every valid transfer request. Validates the request,
+# stores it and starts a new instance of the Professor process in Camunda. Retries while Zeebe
+# is still starting (back pressure).
 @app.post("/start_transfer")
 def start_transfer():
     try:
@@ -405,6 +430,8 @@ def start_transfer():
         return jsonify({"error": "Could not start transfer", "detail": str(exc)}), 502
 
 
+# Publish a message from the Future Department into the matching BPMN catch event, store a
+# final decision, and report the message to the event log.
 def publish_incoming_message(message_name: str, transfer_id: str, variables: dict[str, Any]) -> None:
     if client is None:
         raise RuntimeError("Zeebe is not ready yet")
@@ -443,11 +470,13 @@ def future_department_message():
         return jsonify({"error": "Could not publish message", "detail": str(exc)}), 502
 
 
+# Same as the Future Department callback, for sending messages by hand while testing.
 @app.post("/message")
 def manual_message():
     return future_department_message()
 
 
+# Return the stored state of a transfer (for inspection).
 @app.get("/transfers/<transfer_id>")
 def get_transfer(transfer_id: str):
     with db_connect() as connection:
@@ -461,6 +490,7 @@ def get_transfer(transfer_id: str):
     return jsonify(result)
 
 
+# Return the stored data of a professor (for inspection).
 @app.get("/professors/<professor_id>")
 def get_professor(professor_id: str):
     with db_connect() as connection:
@@ -474,6 +504,7 @@ def get_professor(professor_id: str):
 # Zeebe job handlers. Names match task definitions in the provided BPMN.
 # ---------------------------------------------------------------------------
 
+# Worker (Professor): send the department transfer request to the Future Department.
 async def send_department_transfer_request(
     transferId: str, professorId: str | None = None, professorName: str | None = None,
     professorSalary: float | None = None, salaryCurrency: str | None = None,
@@ -501,6 +532,7 @@ async def send_department_transfer_request(
     return {"departmentTransferRequestSent": True}
 
 
+# Worker (Professor): send the section transfer request to the Current Department process.
 async def send_section_transfer_request(
     transferId: str, professorId: str | None = None, professorName: str | None = None,
     currentDepartment: str | None = None, currentSection: str | None = None,
@@ -516,6 +548,7 @@ async def send_section_transfer_request(
     return {"sectionTransferRequestSent": True}
 
 
+# Worker (Professor): update the professor's section after an internal transfer.
 async def move_to_new_section(transferId: str, professorId: str | None = None, targetSection: str | None = None):
     variables = {"professorId": professorId, "targetSection": targetSection}
     update_professor_section(variables)
@@ -523,6 +556,7 @@ async def move_to_new_section(transferId: str, professorId: str | None = None, t
     return {"professorSectionUpdated": True, "newSection": targetSection}
 
 
+# Worker (Professor): update the professor's department after an approved transfer.
 async def move_to_receiving_department(transferId: str, professorId: str | None = None, targetDepartment: str | None = None):
     variables = {"professorId": professorId, "targetDepartment": targetDepartment}
     update_professor_department(variables)
@@ -530,28 +564,33 @@ async def move_to_receiving_department(transferId: str, professorId: str | None 
     return {"professorDepartmentUpdated": True, "newDepartment": targetDepartment}
 
 
+# Worker (Current Department): inform the receiving section about the internal move.
 async def inform_receiving_section(transferId: str, targetSection: str | None = None):
     log_event("ReceivingSectionInformed", transferId, "current-department", {"targetSection": targetSection})
     return {"receivingSectionInformed": True}
 
 
+# Worker (Current Department): record the internal funding redistribution (no real payment).
 async def arrange_internal_funding_redistribution(transferId: str):
     # Administrative marker only. No real financial transaction takes place.
     log_event("InternalFundingRedistributionRecorded", transferId, "current-department", {"moneyMoved": False})
     return {"internalFundingRedistributed": True, "moneyMoved": False}
 
 
+# Worker (Current Department): confirm the section transfer to the Professor process.
 async def confirm_section_transfer(transferId: str):
     await publish_message("SectionTransferConfirmation", transferId, {"transferId": transferId})
     return {"sectionTransferConfirmed": True}
 
 
+# Worker (Current Department): compare the research importance with the threshold.
 async def review_academic_justification(transferId: str, researchImportance: float | None = None):
     result = assess_research(researchImportance, RESEARCH_IMPORTANCE_THRESHOLD)
     log_event("ResearchAssessed", transferId, "current-department", result)
     return result
 
 
+# Worker (Current Department): check whether both departments together can fund the salary.
 async def verify_funding_arrangement(
     transferId: str, professorSalary: float | None = None,
     futureDepartmentFunding: float | None = None,
@@ -569,6 +608,8 @@ async def verify_funding_arrangement(
     return result
 
 
+# Worker (Current Department): send the complete assessment to the Future Department, which
+# forwards it to the Dean.
 async def send_department_transfer_response(
     transferId: str, professorId: str | None = None, professorName: str | None = None,
     professorSalary: float | None = None, salaryCurrency: str | None = None,
@@ -606,6 +647,7 @@ async def send_department_transfer_response(
     return {"departmentTransferResponseSent": True}
 
 
+# Worker (Dean): review research and domain fit, based on both departments' assessments.
 async def review_transfer_justification(
     transferId: str, futureDepartmentSuitable: bool | None = None,
     futureDepartmentFitReason: str | None = None,
@@ -635,6 +677,7 @@ async def review_transfer_justification(
     return result
 
 
+# Worker (Dean): review the funding proposal and take the final decision.
 async def review_agreed_funding_proposal(
     transferId: str, professorSalary: float | None = None,
     totalFundingAvailable: float | None = None,
@@ -672,6 +715,7 @@ async def review_agreed_funding_proposal(
     return result
 
 
+# Worker (Dean): send the approval to the Future Department.
 async def send_transfer_approved(
     transferId: str, deanAcademicFit: bool | None = None,
     deanFundingApproved: bool | None = None, totalFundingAvailable: float | None = None,
@@ -691,6 +735,7 @@ async def send_transfer_approved(
     return {"approved": True}
 
 
+# Worker (Dean): send the rejection to the Future Department.
 async def send_transfer_rejected(
     transferId: str, deanAcademicFit: bool | None = None,
     deanFundingApproved: bool | None = None, totalFundingAvailable: float | None = None,
@@ -710,6 +755,8 @@ async def send_transfer_rejected(
     return {"approved": False}
 
 
+# Connect every service task type of the BPMN model to its worker function above,
+# including the process variables each worker needs.
 def register_workers(zeebe_worker) -> None:
     # Professor process
     zeebe_worker.task(
@@ -797,10 +844,12 @@ def register_workers(zeebe_worker) -> None:
     )(send_transfer_rejected)
 
 
+# Run the Flask API in its own thread next to the Zeebe workers.
 def serve_http() -> None:
     app.run(host="0.0.0.0", port=5001, threaded=True, use_reloader=False)
 
 
+# Connect to Zeebe, deploy the BPMN model (retrying while Zeebe starts) and run the workers.
 async def run_zeebe() -> None:
     global client, worker
     import grpc
@@ -824,6 +873,7 @@ async def run_zeebe() -> None:
     await worker.work()
 
 
+# Start the database, the HTTP API thread and the Zeebe workers.
 async def main() -> None:
     global event_loop
     init_database()

@@ -82,16 +82,19 @@ DEFAULT_DEPARTMENTS = [
 ]
 
 
+# Current time in UTC as an ISO 8601 string.
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Normalise a research domain name for comparison (lower case, only letters and digits).
 def normalise_domain(value: Any) -> str:
     text = str(value or "").strip().lower()
     text = re.sub(r"[^a-z0-9]+", " ", text)
     return " ".join(text.split())
 
 
+# Open the Future Department's own SQLite database.
 def _connect(database_path: Path) -> sqlite3.Connection:
     database_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database_path, timeout=30)
@@ -100,6 +103,7 @@ def _connect(database_path: Path) -> sqlite3.Connection:
     return connection
 
 
+# Create the tables (departments, assessments, funding reservations) and seed example departments.
 def init_database(database_path: Path = DATABASE_PATH) -> None:
     with _connect(database_path) as connection:
         connection.execute(
@@ -165,6 +169,7 @@ def init_database(database_path: Path = DATABASE_PATH) -> None:
                 )
 
 
+# Funding still available in a department: budget minus committed funding minus open reservations.
 def _department_funding(connection: sqlite3.Connection, department: sqlite3.Row) -> dict[str, float]:
     pending_and_committed = connection.execute(
         """SELECT COALESCE(SUM(amount), 0) FROM funding_reservations
@@ -187,6 +192,8 @@ def _department_funding(connection: sqlite3.Connection, department: sqlite3.Row)
     }
 
 
+# Assess a transfer request: is the professor's domain supported by the target department, and
+# how much of the salary can it fund? Stores the assessment and reserves the proposed funding.
 def assess_transfer_request(database_path: Path, data: dict[str, Any]) -> dict[str, Any]:
     transfer_id = str(data.get("transferId") or data.get("transfer_id") or "").strip()
     target_department = str(data.get("targetDepartment") or data.get("target_department") or "").strip()
@@ -306,6 +313,7 @@ def assess_transfer_request(database_path: Path, data: dict[str, Any]) -> dict[s
         return assessment
 
 
+# Send a BPMN message (name, transfer ID, variables) back to the communication service.
 def _callback(url: str, message_name: str, transfer_id: str, variables: dict[str, Any]) -> None:
     response = requests.post(
         url,
@@ -315,14 +323,17 @@ def _callback(url: str, message_name: str, transfer_id: str, variables: dict[str
     response.raise_for_status()
 
 
+# Build the Flask app of the simulated Future Department (the black-box pool of the BPMN model).
 def create_app(database_path: Path = DATABASE_PATH, callback_url: str = COMMUNICATION_CALLBACK_URL) -> Flask:
     init_database(database_path)
     flask_app = Flask(__name__)
 
+    # Health check.
     @flask_app.get("/health")
     def health():
         return jsonify({"status": "ok", "service": "future-department"})
 
+    # List the departments with their research domains and available funding.
     @flask_app.get("/api/departments")
     def list_departments():
         with _connect(database_path) as connection:
@@ -339,6 +350,7 @@ def create_app(database_path: Path = DATABASE_PATH, callback_url: str = COMMUNIC
                 })
         return jsonify(result)
 
+    # Add or update a department (for testing other scenarios).
     @flask_app.post("/api/departments")
     def upsert_department():
         data = request.get_json(force=True)
@@ -372,6 +384,7 @@ def create_app(database_path: Path = DATABASE_PATH, callback_url: str = COMMUNIC
             )
         return jsonify({"status": "saved", "name": name}), 201
 
+    # Receive the department transfer request, assess it and answer with TransferProposalDocuments.
     @flask_app.post("/api/transfer-requests")
     def transfer_request():
         data = request.get_json(force=True)
@@ -393,6 +406,8 @@ def create_app(database_path: Path = DATABASE_PATH, callback_url: str = COMMUNIC
             logger.exception("Could not send proposal to Current Department")
             return jsonify({"error": "Assessment saved but BPMN callback failed", "detail": str(exc)}), 502
 
+    # Receive the Current Department's assessment and forward the complete case to the Dean
+    # (TransferDocumentsForDeanApproval).
     @flask_app.post("/api/current-department-response")
     def current_department_response():
         data = request.get_json(force=True)
@@ -425,6 +440,8 @@ def create_app(database_path: Path = DATABASE_PATH, callback_url: str = COMMUNIC
             logger.exception("Could not forward Current Department response to Dean")
             return jsonify({"error": "Current Department response saved but Dean callback failed", "detail": str(exc)}), 502
 
+    # Receive the Dean's decision, commit or release the funding reservation and send the
+    # TransferDecision message.
     @flask_app.post("/api/final-decision")
     def final_decision():
         data = request.get_json(force=True)
@@ -496,6 +513,7 @@ def create_app(database_path: Path = DATABASE_PATH, callback_url: str = COMMUNIC
             logger.exception("Could not notify BPMN about final decision")
             return jsonify({"error": "Decision recorded but BPMN callback failed", "detail": str(exc)}), 502
 
+    # Return the stored assessment of a transfer (for inspection).
     @flask_app.get("/api/transfers/<transfer_id>")
     def get_transfer(transfer_id: str):
         with _connect(database_path) as connection:

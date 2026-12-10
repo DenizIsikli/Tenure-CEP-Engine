@@ -90,7 +90,8 @@ define stream Logging(
 
 define stream RoutingError(transfer_id string, error string);
 
-/* StartTransfer reaches Zeebe through the Python communication service. */
+/* Q1 (CEP -> PAIS): a valid StartTransfer request is mapped to process variables and sent to the
+   communication service, which starts a Professor process instance in Camunda (Zeebe). */
 from CustomerStream[
     action == 'StartTransfer' and
     not (transfer_id is null) and
@@ -115,7 +116,7 @@ select transfer_id as transferId,
        current_department_available_funding as currentDepartmentAvailableFunding
 insert into StartTransferOut;
 
-/* Invalid or unsupported envelopes are logged; they do not start BPMN. */
+/* Q2: requests with missing fields are logged as an error event; they do not start BPMN. */
 from CustomerStream[
     transfer_id is null or action is null or
     within_department is null or professor_id is null
@@ -124,15 +125,19 @@ select transfer_id,
        "transfer_id, action, within_department and professor_id are required" as error
 insert into RoutingError;
 
+/* Q2 (continued): requests with an unsupported action are logged as an error event as well. */
 from CustomerStream[not (action is null) and action != 'StartTransfer']
 select transfer_id, "unsupported action" as error
 insert into RoutingError;
 
+/* Q3 (PAIS -> CEP): every activity executed by the Camunda workers is forwarded to the logging
+   service, which builds the XES event log. */
 from MiddlemanStream
 select event, transfer_id, timestamp, role, payload,
        ifThenElse(error is null, "", error) as error
 insert into Logging;
 
+/* Error events from Q2 are written to the event log too, with Siddhi as the role. */
 from RoutingError
 select "Error" as event,
        transfer_id,
