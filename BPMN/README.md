@@ -43,9 +43,9 @@ The Current Department's available funding is supplied with the sample request f
 ## Project structure
 
 ```text
-professor_transfer_project/
+BPMN/
 ├── bpmn/
-│   └── prof_move_dept_to_be.bpmn        # supplied BPMN, kept unchanged
+│   └── prof_move_dept_to_be.bpmn        # TO-BE BPMN model
 ├── deployer/
 │   ├── app.py                           # Flask API + Zeebe task workers
 │   ├── transfer_rules.py                # research/funding/Dean rules
@@ -53,17 +53,23 @@ professor_transfer_project/
 │   └── requirements.txt
 ├── future_department/
 │   ├── app.py                           # separate Future Department server
+│   ├── data/                            # SQLite database, created on first start
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── siddhi/
 │   └── ProfessorTransfer.siddhi         # input routing + event logging
-├── logging_service/                     # existing JSON/XES event logger
+├── logging_service/
+│   ├── app.py                           # JSON/XES event logger
+│   ├── requirements.txt
+│   ├── logs/                            # JSON event logs
+│   └── XES/                             # XES event logs
 ├── event_streams/
 │   ├── send_stream.py
 │   └── test_events.jsonl
 ├── tests/
 │   ├── test_transfer_rules.py
 │   └── test_future_department.py
+├── requirements-dev.txt
 └── docker-compose.yml
 ```
 
@@ -77,44 +83,48 @@ docker compose up --build -d
 
 The communication service deploys `bpmn/prof_move_dept_to_be.bpmn` to Zeebe and registers the workers. The Future Department creates and seeds its database on first start.
 
-Send the sample events:
+The `event-stream` service then sends the four sample requests in `event_streams/test_events.jsonl` to Siddhi automatically. To send them again, add a suffix so the IDs are new:
 
 ```bash
 python event_streams/send_stream.py event_streams/test_events.jsonl --dry-run
-python event_streams/send_stream.py event_streams/test_events.jsonl
+python event_streams/send_stream.py event_streams/test_events.jsonl --id-suffix -2
 ```
 
 Useful addresses:
 
-| Purpose | Address |
-|---|---|
-| Communication health | `http://localhost:5001/health` |
-| Future Department health | `http://localhost:5002/health` |
-| Future Department departments / budgets | `http://localhost:5002/api/departments` |
-| Future Department transfer assessments | `http://localhost:5002/api/transfers/T-100` |
-| Transfer status | `http://localhost:5001/transfers/T-100` |
-| Professor record | `http://localhost:5001/professors/P-100` |
-| Siddhi event input | `http://localhost:7071/customer` |
-| Camunda Operate | `http://localhost:8081` |
+| Purpose                                 | Address                                     |
+| --------------------------------------- | ------------------------------------------- |
+| Communication health                    | `http://localhost:5001/health`              |
+| Future Department health                | `http://localhost:5002/health`              |
+| Future Department departments / budgets | `http://localhost:5002/api/departments`     |
+| Future Department transfer assessments  | `http://localhost:5002/api/transfers/T-100` |
+| Transfer status                         | `http://localhost:5001/transfers/T-100`     |
+| Professor record                        | `http://localhost:5001/professors/P-100`    |
+| Siddhi event input                      | `http://localhost:7071/customer`            |
+| Camunda Operate                         | `http://localhost:8081`                     |
 
 Stop the stack:
- 
+
 ```bash
 docker compose down
 ```
 
 The Future Department SQLite database is stored visibly at `future_department/data/future_department.sqlite3` in the project folder. You can inspect it with any SQLite browser. The communication database is stored in the `professor-transfer-data` Docker volume. To reset Future Department budgets, stop the stack and delete `future_department/data/future_department.sqlite3`; the service will recreate and seed it on the next start. `docker compose down -v` only removes the communication volume.
 
+## Event log and conformance
+
+Every executed activity is logged through Siddhi to the logging service, which writes JSON logs to `logging_service/logs/` and XES logs to `logging_service/XES/<run>_process_log.xes`. Upload the XES file to https://processdoctor.compute.dtu.dk/ together with the P5 compliance graph to check conformance.
+
 ## Future Department database
 
 The service seeds these departments on first start:
 
-| Department | Supported domains | Annual budget | Previously committed | Initially available |
-|---|---|---:|---:|---:|
-| Engineering | Engineering, Mechanical Engineering, Electrical Engineering, Materials Science, Robotics, Civil Engineering | €200,000 | €140,000 | €60,000 |
-| Biology | Biology, Genetics, Molecular Biology, Biotechnology, Ecology | €150,000 | €50,000 | €100,000 |
-| Computer Science | Computer Science, Software Engineering, Artificial Intelligence, Data Science, Computational Physics, Cybersecurity | €300,000 | €200,000 | €100,000 |
-| Medicine | Medicine, Clinical Research, Public Health, Biomedical Science | €250,000 | €100,000 | €150,000 |
+| Department       | Supported domains                                                                                                   | Annual budget | Previously committed | Initially available |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------- | ------------: | -------------------: | ------------------: |
+| Engineering      | Engineering, Mechanical Engineering, Electrical Engineering, Materials Science, Robotics, Civil Engineering         |      €200,000 |             €140,000 |             €60,000 |
+| Biology          | Biology, Genetics, Molecular Biology, Biotechnology, Ecology                                                        |      €150,000 |              €50,000 |            €100,000 |
+| Computer Science | Computer Science, Software Engineering, Artificial Intelligence, Data Science, Computational Physics, Cybersecurity |      €300,000 |             €200,000 |            €100,000 |
+| Medicine         | Medicine, Clinical Research, Public Health, Biomedical Science                                                      |      €250,000 |             €100,000 |            €150,000 |
 
 You can view them:
 
@@ -143,18 +153,19 @@ After updating the database, new transfer requests use the new supported domains
 
 The JSONL file includes four requests:
 
-- `T-100`: Computer Science supports the professor's Computational Physics domain. Future Department funding plus the Current Department's assessment are enough; research meets the threshold. Expected Dean outcome: approve.
-- `T-101`: Engineering supports Materials Science, but the Future Department and Current Department together cannot cover the full salary. Expected Dean outcome: reject for funding.
-- `T-102`: Medicine does not list Astrophysics as a supported professor domain. The Future Department still sends the proposal to the Current Department, the Current Department still assesses research and funding, and the Dean still reviews both stages. Expected Dean outcome: reject for domain fit.
-- `T-103`: Internal section transfer; no Future Department assessment is used.
+- `T-100`: department transfer to `Workflow Test Dept` (Computational Physics, salary 80,000). Rejected: the target department is not in the Future Department database, and the combined funding does not cover the salary.
+- `T-101`: department transfer to `Workflow Test Dept` (Computational Physics, salary 150,000). Rejected for the same reasons.
+- `T-102`: department transfer to `Workflow Test Dept` (Marine Biology, salary 10,000). The Current Department can cover the funding, but the transfer is rejected for domain fit.
+- `T-103`: internal section transfer to Physics; no Future Department assessment is used.
 
-The exact sample outcomes depend on the current budget reservations recorded in the Future Department database. Rejected proposals release their proposed reservation; approved proposals retain it as a committed allocation.
+All three department transfers still pass through the Current Department and the Dean before the decision. To see an approval, add `Workflow Test Dept` with matching domains and budget through `POST /api/departments` and send the events again with a new `--id-suffix`.
 
 ## Tests
 
 Run the business-rule and Future Department HTTP/database tests without starting Docker:
 
 ```bash
+pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 ```
 
@@ -163,6 +174,6 @@ python -m unittest discover -s tests -v
 - The supplied BPMN XML is kept unchanged. It already supports the required sequence: Future Department proposal → Current Department assessment → Future Department sends Dean documents → Dean decision → final TransferDecision back to the Professor and Current Department processes.
 - The BPMN contains three executable processes: Professor, Head Current Department and Dean. Future Department remains an external black-box participant implemented by the new local Python server.
 - The three workflow processes are separate Zeebe process instances. Multiple professor transfers can progress concurrently, each correlated by its own `transferId`.
-- The domain suitability rule is exact list matching. If your course expects a more sophisticated scoring/ranking method, the Future Department's `assess_transfer_request` function is the place to change it.
+- The domain suitability rule is exact list matching. If a more sophisticated scoring/ranking method is needed, the Future Department's `assess_transfer_request` function is the place to change it.
 - Dean decisions are automatic demonstration rules with optional `deanAcademicFit: false` and `deanFundingApproved: false` inputs as vetoes. A real human approval form would be a separate addition.
-- The BPMN file metadata names Camunda Modeler execution platform 8.9.0, while the uploaded Compose stack uses Zeebe/Operate 8.8.0. Verify the version pairing against your course runtime. The XML itself is preserved.
+- The BPMN file metadata names Camunda Modeler execution platform 8.9.0, while the Compose stack uses Zeebe/Operate 8.8.0.
